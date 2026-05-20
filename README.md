@@ -68,16 +68,18 @@ fn example() !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var list = std.ArrayList(u8).init(alloc);
+    var list: std.Io.Writer.Allocating = .init(alloc);
+    defer list.deinit();
 
-    var ser = serializer(.little, .bit, list.writer());
+    var ser = serializer(.little, .bit, &list.writer);
 
     try ser.serialize(MyDataType, mydata);
-    const dat = list.items;
+    try ser.flush();
+    const dat = list.written();
 
-    var fixed_stream = std.io.fixedBufferStream(dat);
+    var fixed: std.Io.Reader = .fixed(dat);
 
-    var de = deserializer(.little, .bit, fixed_stream.reader());
+    var de = deserializer(.little, .bit, &fixed);
     const rede = try de.deserialize(MyDataType, alloc);
     std.log.warn("print : {any}", .{rede});
 }

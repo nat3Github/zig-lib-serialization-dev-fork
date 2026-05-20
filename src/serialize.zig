@@ -24,6 +24,9 @@ const Endian = std.builtin.Endian;
 const expect = std.testing.expect;
 const assert = std.debug.assert;
 
+const IoWriter = std.Io.Writer;
+const IoReader = std.Io.Reader;
+
 const native_endian = builtin.cpu.arch.endian();
 
 /// Generally used instead of `usize` when serializing data in order to ensure identical behavior cross-platform
@@ -58,21 +61,20 @@ fn UnionTag(comptime T: type) type {
     const BaseTag = @typeInfo(T).@"union".tag_type.?;
     const old_fields = @typeInfo(T).@"union".fields;
     const enum_info = @typeInfo(BaseTag).@"enum";
-    var fields_buf: [enum_info.fields.len]std.builtin.Type.EnumField = undefined;
+    const TagInt = enum_info.tag_type;
+    var names_buf: [enum_info.fields.len][]const u8 = undefined;
+    var values_buf: [enum_info.fields.len]TagInt = undefined;
     var i: usize = 0;
     for (old_fields, enum_info.fields) |union_field, enum_field| {
         if (union_field.type != noreturn) {
-            fields_buf[i] = enum_field;
+            names_buf[i] = enum_field.name;
+            values_buf[i] = @intCast(enum_field.value);
             i += 1;
         }
     }
-    const fields = fields_buf[0..i];
-    return @Type(.{ .@"enum" = .{
-        .decls = &.{},
-        .fields = fields,
-        .is_exhaustive = true,
-        .tag_type = enum_info.tag_type,
-    } });
+    const names = names_buf[0..i].*;
+    const values = values_buf[0..i].*;
+    return @Enum(TagInt, .exhaustive, &names, &values);
 }
 
 /// Whether `Pointer` contains bytes which can be directly read to/written from.
@@ -80,7 +82,14 @@ fn UnionTag(comptime T: type) type {
 fn pointerHasIoBytes(comptime Pointer: type) bool {
     const type_info = @typeInfo(Pointer);
     const ptr_info = type_info.pointer;
-    if (Pointer != @Type(type_info)) {
+    const Reconstructed = @Pointer(ptr_info.size, .{
+        .@"const" = ptr_info.is_const,
+        .@"volatile" = ptr_info.is_volatile,
+        .@"allowzero" = ptr_info.is_allowzero,
+        .@"align" = ptr_info.alignment,
+        .@"addrspace" = ptr_info.address_space,
+    }, ptr_info.child, ptr_info.sentinel());
+    if (Pointer != Reconstructed) {
         // Handles pointers to packed struct fields,
         // which painfully cannot be differentiated with typeInfo
         return false;
@@ -116,7 +125,7 @@ pub const SerializationMode = enum {
             const override = @field(T, custom_mode_decl_name);
             switch (@TypeOf(override)) {
                 SerializationMode => return override,
-                @Type(.enum_literal) => {
+                @EnumLiteral() => {
                     const tag = @tagName(override);
                     if (@hasField(SerializationMode, tag)) {
                         return @field(SerializationMode, tag);
@@ -277,12 +286,7 @@ fn orderedBytes(comptime T: type, comptime endian: Endian, comptime mode: enum {
                 return orderedBytes(Int, endian, mode);
             } else switch (s.layout) {
                 .@"packed" => {
-                    const Int = @Type(.{
-                        .int = .{
-                            .bits = @bitSizeOf(T),
-                            .signedness = .unsigned,
-                        },
-                    });
+                    const Int = @Int(.unsigned, @bitSizeOf(T));
                     return orderedBytes(Int, endian, mode);
                 },
                 .auto, .@"extern" => {
@@ -310,19 +314,18 @@ fn orderedBytes(comptime T: type, comptime endian: Endian, comptime mode: enum {
 }
 
 /// Reads values from a reader
-pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing, comptime ReaderType: type) type {
+pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing) type {
     return struct {
         pub const endian: Endian = endianness;
         pub const packing: Packing = packing_mode;
 
-        pub const UnderlyingReader: type = ReaderType;
         pub const ActiveReader: type = switch (packing) {
-            .bit => std.io.BitReader(endian, UnderlyingReader),
-            .byte => UnderlyingReader,
+            .bit => bitio.BitReader(endian),
+            .byte => *IoReader,
         };
 
-        pub const ReadError = error{} || ActiveReader.Error; // empty error set merge so tooling knows its an error set
-        pub const ReadEofError = error{EndOfStream} || ReadError;
+        pub const ReadError = IoReader.Error;
+        pub const ReadEofError = IoReader.Error;
 
         /// Signifies that the type is a valid deserializer
         const ValidDeserializer = Deserializer;
@@ -331,10 +334,10 @@ pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing,
 
         const Self = @This();
 
-        pub fn init(reader: UnderlyingReader) Self {
+        pub fn init(reader: *IoReader) Self {
             return Self{
                 .reader = switch (packing) {
-                    .bit => std.io.bitReader(endian, reader),
+                    .bit => bitio.BitReader(endian).init(reader),
                     .byte => reader,
                 },
             };
@@ -349,14 +352,14 @@ pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing,
         fn deserializeInt(self: *Self, comptime Int: type) !Int {
             return switch (packing) {
                 .bit => bitio.bitReadInt(&self.reader, Int),
-                .byte => bitio.byteReadInt(&self.reader, endian, Int),
+                .byte => bitio.byteReadInt(self.reader, endian, Int),
             };
         }
 
         fn deserializeEnum(self: *Self, comptime Enum: type) !Enum {
             return switch (packing) {
                 .bit => bitio.bitReadEnum(&self.reader, Enum),
-                .byte => bitio.byteReadEnum(&self.reader, endian, Enum),
+                .byte => bitio.byteReadEnum(self.reader, endian, Enum),
             };
         }
         fn deserializeUnion(self: *Self, info: Type.Union, T: type, alloc: Allocator) !T {
@@ -438,20 +441,12 @@ pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing,
             switch (comptime SerializationMode.get(T)) {
                 .none, .ignore_custom => {},
                 .unserializable => comptime unreachable,
-                .packed_union => return @bitCast(try self.deserializeInt(@Type(.{
-                    .int = .{
-                        .signedness = .unsigned,
-                        .bits = @bitSizeOf(T),
-                    },
-                }))),
+                .packed_union => return @bitCast(try self.deserializeInt(@Int(.unsigned, @bitSizeOf(T)))),
                 .noop => return @as(T, undefined),
             }
 
             if (comptime intSerializable(T)) {
-                const U = @Type(.{ .int = .{
-                    .signedness = .unsigned,
-                    .bits = @bitSizeOf(T),
-                } });
+                const U = @Int(.unsigned, @bitSizeOf(T));
                 return @bitCast(try self.deserializeInt(U));
             }
 
@@ -489,7 +484,9 @@ pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing,
                 .@"union" => |info| try self.deserializeUnion(info, T, alloc),
 
                 .vector => |info| {
-                    return self.deserialize([info.len]info.child, alloc);
+                    const arr = try self.deserialize([info.len]info.child, alloc);
+                    const v: T = arr;
+                    return v;
                 },
                 .array => |info| blk: {
                     var val: T = undefined;
@@ -529,21 +526,20 @@ pub fn Deserializer(comptime endianness: Endian, comptime packing_mode: Packing,
 pub fn deserializer(
     comptime endian: Endian,
     comptime packing: Packing,
-    reader: anytype,
-) Deserializer(endian, packing, @TypeOf(reader)) {
+    reader: *IoReader,
+) Deserializer(endian, packing) {
     return .init(reader);
 }
 
 /// Writes values to a writer
-pub fn Serializer(comptime endianness: Endian, comptime packing_mode: Packing, comptime WriterType: type) type {
+pub fn Serializer(comptime endianness: Endian, comptime packing_mode: Packing) type {
     return struct {
         pub const endian: Endian = endianness;
         pub const packing: Packing = packing_mode;
 
-        pub const UnderlyingWriter: type = WriterType;
         pub const ActiveWriter: type = switch (packing) {
-            .bit => std.io.BitWriter(endian, UnderlyingWriter),
-            .byte => UnderlyingWriter,
+            .bit => bitio.BitWriter(endian),
+            .byte => *IoWriter,
         };
 
         /// Signifies that the type is a valid serializer
@@ -553,12 +549,12 @@ pub fn Serializer(comptime endianness: Endian, comptime packing_mode: Packing, c
 
         const Self = @This();
 
-        pub const Error = error{} || UnderlyingWriter.Error; // empty error set merge so tooling knows its an error set
+        pub const Error = IoWriter.Error;
 
-        pub fn init(writer: UnderlyingWriter) Self {
+        pub fn init(writer: *IoWriter) Self {
             return Self{
                 .writer = switch (packing) {
-                    .bit => std.io.bitWriter(endian, writer),
+                    .bit => bitio.BitWriter(endian).init(writer),
                     .byte => writer,
                 },
             };
@@ -572,14 +568,14 @@ pub fn Serializer(comptime endianness: Endian, comptime packing_mode: Packing, c
         fn serializeInt(self: *Self, comptime Int: type, value: Int) !void {
             return switch (packing) {
                 .bit => bitio.bitWriteInt(&self.writer, Int, value),
-                .byte => bitio.byteWriteInt(&self.writer, endian, Int, value),
+                .byte => bitio.byteWriteInt(self.writer, endian, Int, value),
             };
         }
 
         fn serializeEnum(self: *Self, comptime Enum: type, tag: Enum) !void {
             return switch (packing) {
                 .bit => bitio.bitWriteEnum(&self.writer, Enum, tag),
-                .byte => bitio.byteWriteEnum(&self.writer, endian, Enum, tag),
+                .byte => bitio.byteWriteEnum(self.writer, endian, Enum, tag),
             };
         }
         fn serializeUnion(self: *Self, info: Type.Union, T: type, value: T) !void {
@@ -613,12 +609,7 @@ pub fn Serializer(comptime endianness: Endian, comptime packing_mode: Packing, c
             switch (comptime SerializationMode.get(T)) {
                 .none, .ignore_custom => {},
                 .unserializable => comptime unreachable,
-                .packed_union => return self.serializeInt(@Type(.{
-                    .int = .{
-                        .signedness = .unsigned,
-                        .bits = @bitSizeOf(T),
-                    },
-                }), @bitCast(value)),
+                .packed_union => return self.serializeInt(@Int(.unsigned, @bitSizeOf(T)), @bitCast(value)),
                 .noop => return,
             }
 
@@ -632,10 +623,7 @@ pub fn Serializer(comptime endianness: Endian, comptime packing_mode: Packing, c
             }
 
             if (comptime intSerializable(T)) {
-                const U = @Type(.{ .int = .{
-                    .signedness = .unsigned,
-                    .bits = @bitSizeOf(T),
-                } });
+                const U = @Int(.unsigned, @bitSizeOf(T));
                 return try self.serializeInt(U, @bitCast(value));
             } else switch (@typeInfo(T)) {
                 .void, .undefined, .null => return {},
@@ -739,8 +727,8 @@ pub inline fn assertDeserializer(deserializer_value: anytype) void {
 pub fn serializer(
     comptime endian: Endian,
     comptime packing: Packing,
-    writer: anytype,
-) Serializer(endian, packing, @TypeOf(writer)) {
+    writer: *IoWriter,
+) Serializer(endian, packing) {
     return .init(writer);
 }
 
@@ -756,11 +744,10 @@ fn testSerializableDeserializableExtra(
     expectEqlFn: anytype,
 ) !void {
     // we use this as a buffer to write our serialized data to
-    var serialized_data: std.ArrayList(u8) = .init(testing.allocator);
+    var serialized_data: IoWriter.Allocating = .init(testing.allocator);
     defer serialized_data.deinit();
 
-    const writer = serialized_data.writer();
-    var _serializer = serializer(endian, packing, writer);
+    var _serializer = serializer(endian, packing, &serialized_data.writer);
 
     _serializer.serialize(T, x) catch |err| {
         if (err == error.OutOfMemory) return error.SkipZigTest;
@@ -779,10 +766,9 @@ fn testSerializableDeserializableExtra(
 
     const arena_alloc = arena.allocator();
 
-    var stream: std.io.StreamSource = .{ .buffer = std.io.fixedBufferStream(serialized_data.items) };
-    const reader = stream.reader();
+    var reader: IoReader = .fixed(serialized_data.written());
 
-    var _deserializer = deserializer(endian, packing, reader);
+    var _deserializer = deserializer(endian, packing, &reader);
 
     const y: T = _deserializer.deserialize(T, arena_alloc) catch |err| {
         if (err == error.OutOfMemory) return error.SkipZigTest;
@@ -818,37 +804,25 @@ fn testIntSerializerDeserializer(comptime endian: Endian, comptime packing: Pack
     };
 
     var data_mem: [total_bytes]u8 = undefined;
-    var out = std.io.fixedBufferStream(&data_mem);
-    var _serializer = serializer(endian, packing, out.writer());
-
-    var in = std.io.fixedBufferStream(&data_mem);
-    var _deserializer = deserializer(endian, packing, in.reader());
+    var out: IoWriter = .fixed(&data_mem);
+    var _serializer = serializer(endian, packing, &out);
 
     comptime var i: comptime_int = 0;
     inline while (i <= max_test_bitsize) : (i += 1) {
-        const U: type = @Type(.{ .int = .{
-            .signedness = .unsigned,
-            .bits = i,
-        } });
-        const S: type = @Type(.{ .int = .{
-            .signedness = .signed,
-            .bits = i,
-        } });
+        const U: type = @Int(.unsigned, i);
+        const S: type = @Int(.signed, i);
         try _serializer.serializeInt(U, i);
         if (i != 0) try _serializer.serializeInt(S, -1) else try _serializer.serialize(S, 0);
     }
     try _serializer.flush();
 
+    var in: IoReader = .fixed(&data_mem);
+    var _deserializer = deserializer(endian, packing, &in);
+
     i = 0;
     inline while (i <= max_test_bitsize) : (i += 1) {
-        const U: type = @Type(.{ .int = .{
-            .signedness = .unsigned,
-            .bits = i,
-        } });
-        const S: type = @Type(.{ .int = .{
-            .signedness = .signed,
-            .bits = i,
-        } });
+        const U: type = @Int(.unsigned, i);
+        const S: type = @Int(.signed, i);
         const x: U = try _deserializer.deserialize(U, undefined);
         const y: S = try _deserializer.deserialize(S, undefined);
         try testing.expectEqual(x, @as(U, i));
@@ -865,11 +839,13 @@ fn testIntSerializerDeserializer(comptime endian: Endian, comptime packing: Pack
     const extra_packed_byte: comptime_int = @intFromBool(total_bits % 8 > 0);
     const total_packed_bytes: comptime_int = (total_bits / 8) + extra_packed_byte;
 
-    try testing.expectEqual(in.pos, if (packing == .bit) total_packed_bytes else total_bytes);
+    try testing.expectEqual(in.seek, if (packing == .bit) total_packed_bytes else total_bytes);
 
     //Verify that empty error set works with serializer.
     //deserializer is covered by FixedBufferStream
-    var null_serializer = serializer(endian, packing, std.io.null_writer);
+    var discard_buf: [64]u8 = undefined;
+    var discarding: IoWriter.Discarding = .init(&discard_buf);
+    var null_serializer = serializer(endian, packing, &discarding.writer);
     try null_serializer.serialize(@TypeOf(data_mem), data_mem);
     try null_serializer.flush();
 }
@@ -886,10 +862,10 @@ fn testIntSerializerDeserializerInfNaN(
     comptime endian: Endian,
     comptime packing: Packing,
 ) !void {
-    var data: std.ArrayList(u8) = .init(testing.allocator);
+    var data: IoWriter.Allocating = .init(testing.allocator);
     defer data.deinit();
 
-    var _serializer = serializer(endian, packing, data.writer());
+    var _serializer = serializer(endian, packing, &data.writer);
 
     try _serializer.serialize(f16, math.nan(f16));
     try _serializer.serialize(f16, math.inf(f16));
@@ -904,9 +880,9 @@ fn testIntSerializerDeserializerInfNaN(
 
     try _serializer.flush();
 
-    var buffer = std.io.fixedBufferStream(data.items);
+    var buffer: IoReader = .fixed(data.written());
 
-    var _deserializer = deserializer(endian, packing, buffer.reader());
+    var _deserializer = deserializer(endian, packing, &buffer);
 
     const nan_check_f16: f16 = try _deserializer.deserialize(f16, undefined);
     const inf_check_f16: f16 = try _deserializer.deserialize(f16, undefined);
@@ -1066,19 +1042,23 @@ fn testBadData(comptime endian: Endian, comptime packing: Packing) !void {
     };
 
     var data_mem: [4]u8 = undefined;
-    var out = std.io.fixedBufferStream(&data_mem);
-    var _serializer = serializer(endian, packing, out.writer());
-
-    var in = std.io.fixedBufferStream(&data_mem);
-    var _deserializer = deserializer(endian, packing, in.reader());
+    var out: IoWriter = .fixed(&data_mem);
+    var _serializer = serializer(endian, packing, &out);
 
     try _serializer.serialize(u14, 3);
     try _serializer.flush();
+
+    var in: IoReader = .fixed(&data_mem);
+    var _deserializer = deserializer(endian, packing, &in);
     try testing.expectError(error.Corrupt, _deserializer.deserialize(A, undefined));
-    out.pos = 0;
+
+    out = .fixed(&data_mem);
+    _serializer = serializer(endian, packing, &out);
     try _serializer.serialize(u14, 3);
     try _serializer.serialize(u14, 88);
     try _serializer.flush();
+    in = .fixed(&data_mem);
+    _deserializer = deserializer(endian, packing, &in);
     try testing.expectError(error.Corrupt, _deserializer.deserialize(C, undefined));
 }
 
@@ -1140,16 +1120,17 @@ fn example() !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const alloc = arena.allocator();
-    var list = std.ArrayList(u8).init(alloc);
+    var list: IoWriter.Allocating = .init(alloc);
 
-    var ser = serializer(.little, .bit, list.writer());
+    var ser = serializer(.little, .bit, &list.writer);
 
     try ser.serialize(MyDataType, mydata);
-    const dat = list.items;
+    try ser.flush();
+    const dat = list.written();
 
-    var fixed_stream = std.io.fixedBufferStream(dat);
+    var fixed: IoReader = .fixed(dat);
 
-    var de = deserializer(.little, .bit, fixed_stream.reader());
+    var de = deserializer(.little, .bit, &fixed);
     const rede = try de.deserialize(MyDataType, alloc);
     std.log.warn("print : {any}", .{rede});
 }
